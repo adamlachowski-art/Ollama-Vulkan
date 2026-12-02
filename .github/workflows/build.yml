@@ -10,6 +10,8 @@ on:
 
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: windows-2022
     env:
       OLLAMA_VERSION: 0.32.6
@@ -60,9 +62,41 @@ jobs:
         with:
           name: Ollama-Vulkan
           path: release/Ollama-Vulkan.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Check for a completed release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          READY_TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and any(.assets[]; .name == "Ollama-Vulkan.zip" and .state == "uploaded" and .size > 0)) | .tag_name')
+          if grep -Fxq -- "$TAG" <<< "$READY_TAGS"; then
+            echo "Release $TAG is already published with the ZIP; skipping."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.publish == 'true'
+        with:
+          name: Ollama-Vulkan
+          path: release
 
       - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.release.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: release/Ollama-Vulkan.zip
+          fail_on_unmatched_files: true
