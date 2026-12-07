@@ -26,8 +26,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve version and create tag
+      - name: Resolve version and ensure tag
         id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git remote add upstream https://github.com/ollama/ollama.git 2>/dev/null || true
           git fetch --tags upstream 2>/dev/null || true
@@ -35,20 +37,42 @@ jobs:
           VER=${VER#v}
           if [ -z "$VER" ]; then VER="0.0.0"; fi
           TAG="v${VER}-$(date +%Y%m%d)"
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists; skipping."
-            echo "created=false" >> "$GITHUB_OUTPUT"
+          SHA=$(git rev-parse HEAD)
+          REMOTE_TAG=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          if [ -n "$REMOTE_TAG" ]; then
+            TAG_SHA=$(printf '%s\n' "$REMOTE_TAG" | awk -v ref="refs/tags/$TAG" '
+              $2 == ref {sha=$1}
+              $2 == ref "^{}" {peeled=$1}
+              END {print (peeled != "" ? peeled : sha)}')
+            if [ "$TAG_SHA" != "$SHA" ]; then
+              echo "::error::Tag $TAG points to $TAG_SHA, expected $SHA; refusing to move it."
+              exit 1
+            fi
+          fi
+
+          # API errors must fail the step, not be treated as a missing release.
+          READY_TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and any(.assets[]; .name == "Ollama-Vulkan.zip" and .state == "uploaded" and .size > 0)) | .tag_name')
+          if grep -Fxq -- "$TAG" <<< "$READY_TAGS"; then
+            if [ -z "$REMOTE_TAG" ]; then
+              echo "::error::Release $TAG exists but its remote tag is missing."
+              exit 1
+            fi
+            echo "Release $TAG is already published with the ZIP; skipping."
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag "$TAG"
-          git push origin "$TAG"
-          echo "created=true" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$REMOTE_TAG" ]; then
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG:refs/tags/$TAG"
+          else
+            echo "Reusing tag $TAG at $SHA."
+          fi
+          echo "dispatch=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Start the Windows build on the new tag
-        if: steps.tag.outputs.created == 'true'
+      - name: Start the Windows build on the tag
+        if: steps.tag.outputs.dispatch == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -10,6 +10,8 @@ on:
 
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: windows-2022
     env:
       OLLAMA_VERSION: 0.32.6
@@ -46,23 +48,161 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 2
 
+      - name: Generate Go license notices
+        run: cmake --build build --config Release --target ollama-go-license
+
       - name: Assemble package
         shell: powershell
         run: |
           $out = "release\Ollama-Vulkan"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item ollama.exe $out\
-          Copy-Item build\lib\ollama "$out\lib\ollama" -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "$out\lib\ollama" | Out-Null
+          Copy-Item ollama.exe, LICENSE $out\
+          Copy-Item build\lib\ollama\* "$out\lib\ollama\" -Recurse -Force
           Set-Content -Path "$out\start-ollama.bat" -Value "@echo off`r`ncd /d `"%~dp0`"`r`nollama serve`r`n" -Encoding ascii
           Compress-Archive -Path $out -DestinationPath release\Ollama-Vulkan.zip -Force
+
+      - name: Smoke test extracted ZIP (no GPU required)
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testDir = Join-Path $env:RUNNER_TEMP ("ollama-zip-" + [guid]::NewGuid())
+          $package = Join-Path $testDir 'Ollama-Vulkan'
+          $server = $null
+
+          function Stop-SmokeProcess($process) {
+            if ($null -eq $process) { return }
+            if (-not $process.HasExited) {
+              try { $process.Kill($true) }
+              catch { if (-not $process.HasExited) { throw } }
+              if (-not $process.WaitForExit(5000)) {
+                throw "Process $($process.Id) did not stop"
+              }
+            }
+            $process.Dispose()
+          }
+
+          function Invoke-SmokeVersion($exe, $workingDirectory) {
+            $stdout = Join-Path $testDir 'version.stdout.log'
+            $stderr = Join-Path $testDir 'version.stderr.log'
+            $process = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory $workingDirectory -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            try {
+              if (-not $process.WaitForExit(15000)) { throw "$exe --version timed out" }
+              $output = Get-Content -LiteralPath $stdout, $stderr
+              $output | Write-Host
+              if ($process.ExitCode -ne 0) { throw "$exe exited with code $($process.ExitCode)" }
+              $output
+            } finally {
+              Stop-SmokeProcess $process
+            }
+          }
+
+          try {
+            Expand-Archive -LiteralPath 'release\Ollama-Vulkan.zip' -DestinationPath $testDir
+            foreach ($file in @(
+              'ollama.exe', 'start-ollama.bat', 'LICENSE',
+              'lib\ollama\GO_LICENSE', 'lib\ollama\LLAMA_CPP_LICENSE',
+              'lib\ollama\CPP_HTTPLIB_LICENSE', 'lib\ollama\LLAMA_CPP_VENDORS_LICENSE',
+              'lib\ollama\llama-server.exe', 'lib\ollama\llama-quantize.exe',
+              'lib\ollama\ggml.dll', 'lib\ollama\ggml-base.dll', 'lib\ollama\ggml-cpu-x64.dll',
+              'lib\ollama\llama.dll', 'lib\ollama\mtmd.dll', 'lib\ollama\llama-common.dll',
+              'lib\ollama\llama-server-impl.dll', 'lib\ollama\llama-quantize-impl.dll',
+              'lib\ollama\msvcp140.dll', 'lib\ollama\vcruntime140.dll',
+              'lib\ollama\vcruntime140_1.dll', 'lib\ollama\vcomp140.dll',
+              'lib\ollama\vulkan\ggml-vulkan.dll'
+            )) {
+              $path = Join-Path $package $file
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+                throw "Missing or empty file in ZIP: $file"
+              }
+            }
+
+            # Keep SDK and build directories off the child processes' DLL search path.
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $env:OLLAMA_VULKAN = '0'
+            $env:OLLAMA_NO_CLOUD = '1'
+            $env:USERPROFILE = $testDir
+            $env:OLLAMA_MODELS = Join-Path $testDir 'models'
+
+            $nativeDir = Join-Path $package 'lib\ollama'
+            Invoke-SmokeVersion (Join-Path $nativeDir 'llama-server.exe') $nativeDir | Out-Null
+
+            $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            try { $port = $listener.LocalEndpoint.Port }
+            finally { $listener.Stop() }
+            $env:OLLAMA_HOST = "127.0.0.1:$port"
+            $ollama = Join-Path $package 'ollama.exe'
+            $stdout = Join-Path $testDir 'serve.stdout.log'
+            $stderr = Join-Path $testDir 'serve.stderr.log'
+            $server = Start-Process -FilePath $ollama -ArgumentList 'serve' -WorkingDirectory $package -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            do {
+              if ($server.HasExited) { throw "ollama serve exited with code $($server.ExitCode)" }
+              try { $api = Invoke-RestMethod -Uri "http://$env:OLLAMA_HOST/api/version" -NoProxy -TimeoutSec 2 }
+              catch { $api = $null }
+              if ($null -ne $api) { break }
+              Start-Sleep -Milliseconds 500
+            } while ($timer.Elapsed.TotalSeconds -lt 60)
+            if ($null -eq $api) { throw 'Ollama API did not respond within 60 seconds' }
+            if ($api.version -cne $env:OLLAMA_VERSION) {
+              throw "Unexpected API version '$($api.version)', expected '$env:OLLAMA_VERSION'"
+            }
+
+            $version = Invoke-SmokeVersion $ollama $package
+            if ($version -cnotcontains "ollama version is $env:OLLAMA_VERSION") {
+              throw 'ollama --version did not report the expected version'
+            }
+          } finally {
+            try {
+              Stop-SmokeProcess $server
+              Get-ChildItem -LiteralPath $testDir -Filter 'serve.*.log' -ErrorAction SilentlyContinue |
+                Get-Content | Write-Host
+            } finally {
+              if (Test-Path -LiteralPath $testDir) { Remove-Item -LiteralPath $testDir -Recurse -Force }
+            }
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: Ollama-Vulkan
           path: release/Ollama-Vulkan.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Check for a completed release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          READY_TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and any(.assets[]; .name == "Ollama-Vulkan.zip" and .state == "uploaded" and .size > 0)) | .tag_name')
+          if grep -Fxq -- "$TAG" <<< "$READY_TAGS"; then
+            echo "Release $TAG is already published with the ZIP; skipping."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.publish == 'true'
+        with:
+          name: Ollama-Vulkan
+          path: release
 
       - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.release.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: release/Ollama-Vulkan.zip
+          fail_on_unmatched_files: true
