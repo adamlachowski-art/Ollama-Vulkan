@@ -41,6 +41,7 @@ jobs:
         run: >
           cmake -S . -B build
           -DOLLAMA_LLAMA_BACKENDS=vulkan
+          "-DGGML_VULKAN_SPIRV_INCLUDE_DIR=$env:VULKAN_SDK/Include"
           -DOLLAMA_VERSION=$env:OLLAMA_VERSION
           -DCMAKE_BUILD_TYPE=Release
           -G "Visual Studio 17 2022" -A x64
