@@ -83,15 +83,22 @@ exit /b 0
 call :build
 if errorlevel 1 exit /b 1
 
+cmake --build "%BUILD%" --config Release --target ollama-go-license
+if errorlevel 1 exit /b 1
+
+for %%F in (GO_LICENSE LLAMA_CPP_LICENSE CPP_HTTPLIB_LICENSE LLAMA_CPP_VENDORS_LICENSE) do (
+  if not exist "%BUILD%\lib\ollama\%%F" (
+    echo Error: missing package license "%BUILD%\lib\ollama\%%F"
+    exit /b 1
+  )
+)
+
 if exist "%OUT%" rmdir /s /q "%OUT%"
 mkdir "%OUT%"
 
 copy /y "%SRC%\ollama.exe" "%OUT%\" >nul
-if not exist "%BUILD%\lib\ollama" (
-  echo Error: native payload missing under %BUILD%\lib\ollama
-  exit /b 1
-)
-xcopy /e /i /y "%BUILD%\lib\ollama" "%OUT%\lib\ollama\" >nul
+copy /y "%SRC%\LICENSE" "%OUT%\" >nul || exit /b 1
+xcopy /e /i /y "%BUILD%\lib\ollama" "%OUT%\lib\ollama\" >nul || exit /b 1
 
 rem ---- MinGW runtime helper (kept for layout parity with the release zip) ----
 if exist "C:\Users\Han\mingw64\bin\libwinpthread-1.dll" copy /y "C:\Users\Han\mingw64\bin\libwinpthread-1.dll" "%OUT%\" >nul
